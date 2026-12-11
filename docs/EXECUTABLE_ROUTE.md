@@ -32,6 +32,13 @@ The route is complete only when every required task has status `verified`.
 Process exit code zero is necessary but insufficient: expected artifacts must
 exist and pass format and taxon validation.
 
+This contract builds a concatenated reference for concordance. If
+`analysis.allow_concatenation` is `false`, `execute` fails before planning or
+execution. An explicitly requested species-tree or conflict route is not
+implemented by this contract. The older `run --execute` command only runs a
+concatenated tree and refuses a different recommended route; `run --no-execute`
+remains available for command preparation.
+
 ## Backend Contract
 
 - Authoritative backend for the `0.x` route: IQ-TREE 2.
@@ -70,10 +77,15 @@ Execution writes:
 08_runs/<run-id>/outputs/
 ```
 
-`<run-id>` is derived from the resolved configuration, selected input
-checksums, execution-contract schema, backend requirement, resources, and
-random seed. Identical work maps to the same resumable run; changed evidence or
-contract semantics map to a new directory.
+`<run-id>` is derived from the configuration, all candidate and selected
+input checksums, execution-contract schema, resolved backend identity,
+resources, and random seed. The backend identity records the executable path,
+version banner, and SHA-256 checksum. External task records retain the identity
+used to execute them, checked before and after each task. Provenance separates
+that execution identity from tools detected when a report is generated.
+Identical work maps to the same resumable run; changed
+evidence or backend maps to a new directory. A plan-only run created while the
+backend is unavailable is separate from a later run with an installed backend.
 
 Tasks transition through explicit states:
 
@@ -94,6 +106,18 @@ work when the command and inputs are unchanged. FAIR PhyloFlow never adds
 IQ-TREE's destructive `-redo` option automatically.
 
 ## Validation Rules
+
+Locus input uses the IUPAC DNA symbols `ACGTRYSWKMBDHVN`, plus `?` and `-`.
+Case is ignored. Other characters cause the locus to be excluded; two files
+with the same filename stem are both rejected as duplicate locus IDs. Alphabet
+validation cannot prove that a sequence is DNA: a protein made entirely from
+overlapping symbols can still pass. Input origin and homology remain the
+researcher's responsibility. Missing fraction counts `N`, `?`, and `-`, not
+all ambiguity symbols.
+
+The configured outgroup is a locus-selection requirement. This execution route
+does not pass it as an IQ-TREE rooting argument; interpret the resulting trees
+as unrooted unless they are explicitly rooted in a separate, verified step.
 
 Reference and locus trees must:
 
@@ -124,7 +148,8 @@ interprets one measure as the other.
 | 5 | External-task or output-validation failure |
 
 No missing tool is downloaded automatically. Planning and non-executing
-commands remain available without IQ-TREE.
+commands remain available without IQ-TREE; if it is available, plan creation
+probes its version and hashes its executable without running tree inference.
 
 ## FAIR Package
 
@@ -138,11 +163,23 @@ byte count; and requires every packaged file to have a matching RO-Crate file
 entity. Verification fails for missing, altered, unlisted, duplicated, or
 unsafe-path entries.
 
+The report rejects a structured run if the configuration, candidate input
+files, selection tables, recorded backend identity, or verified output
+checksums no longer match its plan. The package checks that its report evidence
+has not changed since reporting, and its verifier compares the packaged run,
+selection tables, configuration snapshot, and provenance identities. Legacy
+`run` output requires a matching evidence record; older or mixed outputs need a
+fresh output directory. These consistency checks do not establish biological
+correctness or independently validate RO-Crate profile conformance.
+
 The live run retains exact execution paths. Its packaged copy replaces the run
 root with `${RUN_DIR}` and reduces unrelated absolute paths to basenames to
 avoid disclosing workstation directory layouts. Original execution and task
 fingerprints remain recorded as provenance identifiers; the packaged plan is an
 evidence snapshot, not a directly resumable plan.
+For verified outputs whose embedded paths are redacted during packaging, the
+packaged run state preserves the original execution checksum and separately
+records a checksum for the redacted packaged file.
 
 The current example alignments are deterministic workflow fixtures. Genuine
 biological validation data remain a separate future milestone.

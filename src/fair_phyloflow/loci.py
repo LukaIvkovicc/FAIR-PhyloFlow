@@ -8,6 +8,11 @@ from Bio import SeqIO
 
 from .config import WorkflowConfig
 
+# IUPAC DNA ambiguity codes preserve legitimate uncertain bases.  A sequence
+# composed solely of these symbols can still be protein, so this is validation
+# of the declared alphabet rather than proof of biological molecule type.
+_NUCLEOTIDE_SYMBOLS = frozenset("ACGTRYSWKMBDHVN?-")
+
 
 def _missing_fraction(seq: str) -> float:
     if not seq:
@@ -20,8 +25,13 @@ def _missing_fraction(seq: str) -> float:
 
 
 def compute_locus_metrics(alignments_dir: Path) -> pd.DataFrame:
+    """Assess FASTA alignment structure, DNA symbols, and unique locus IDs."""
     rows: list[dict[str, object]] = []
-    for path in sorted(list(alignments_dir.glob("*.fa")) + list(alignments_dir.glob("*.fasta"))):
+    paths = sorted(list(alignments_dir.glob("*.fa")) + list(alignments_dir.glob("*.fasta")))
+    stem_counts: dict[str, int] = {}
+    for path in paths:
+        stem_counts[path.stem] = stem_counts.get(path.stem, 0) + 1
+    for path in paths:
         validation_errors: list[str] = []
         try:
             records = list(SeqIO.parse(str(path), "fasta"))
@@ -36,6 +46,11 @@ def compute_locus_metrics(alignments_dir: Path) -> pd.DataFrame:
         identifiers = [record.id for record in records]
         if len(identifiers) != len(set(identifiers)):
             validation_errors.append("duplicate_taxon_ids")
+        if stem_counts[path.stem] > 1:
+            validation_errors.append("duplicate_locus_id")
+        invalid_symbols = sorted({ch for record in records for ch in str(record.seq).upper()} - _NUCLEOTIDE_SYMBOLS)
+        if invalid_symbols:
+            validation_errors.append(f"invalid_nucleotide_characters:{''.join(invalid_symbols)}")
         aln_len = max(lengths) if lengths else 0
         mf = sum(_missing_fraction(str(r.seq)) for r in records) / len(records) if records else 1.0
         rows.append(

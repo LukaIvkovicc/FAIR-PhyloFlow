@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 from pathlib import Path
 
+import fair_phyloflow.run_contract as run_contract_module
 from fair_phyloflow.concatenate import concatenate_alignments
 from fair_phyloflow.config import WorkflowConfig
+from fair_phyloflow.packaging import _make_packaged_run_portable
+from fair_phyloflow.provenance import sha256_file
 from fair_phyloflow.run_contract import (
     TaskSpec,
     _normalize_concordance,
     _validate_tabular_output,
+    build_run_id,
     build_run_plan,
     execute_run_plan,
     validate_iqtree_version,
@@ -162,6 +167,62 @@ def test_incompatible_iqtree_is_blocked(tmp_path: Path) -> None:
     compatible, message = validate_iqtree_version(str(binary))
     assert compatible is False
     assert "Unsupported" in message
+
+
+def test_backend_change_cannot_relabel_or_reuse_previous_results(tmp_path: Path) -> None:
+    """A different IQ-TREE binary must produce a different run, preserving old state."""
+    cfg, plan = _plan_fixture(tmp_path)
+    selected = sorted(Path("examples/demo_project/alignments").glob("*.fa"))
+    config = Path("examples/demo_project/project.yaml")
+    original_id = build_run_id(cfg, config, selected)
+    first = execute_run_plan(plan, cfg)
+    assert first.status == "complete"
+    state_path = Path(first.state_path)
+    before = state_path.read_bytes()
+    recorded = json.loads(before)
+    assert recorded["tasks"]["reference_tree"]["backend_identity"]["version"].endswith("2.2.2")
+    _fake_iqtree(Path(cfg.execution.iqtree_bin), version="2.3.6")
+    assert build_run_id(cfg, config, selected) != original_id
+    resumed = execute_run_plan(plan, cfg)
+    assert resumed.status == "blocked"
+    assert "identity" in resumed.message
+    assert state_path.read_bytes() == before
+
+
+def test_backend_replacement_during_task_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """Never record a task as verified if its binary changes during execution."""
+    cfg, plan = _plan_fixture(tmp_path)
+    original_runner = run_contract_module.run_argv
+
+    def replace_backend_after_run(*args, **kwargs):
+        """Simulate a software replacement between launch and verification."""
+        result = original_runner(*args, **kwargs)
+        _fake_iqtree(Path(cfg.execution.iqtree_bin), version="2.3.6")
+        return result
+
+    monkeypatch.setattr(run_contract_module, "run_argv", replace_backend_after_run)
+    summary = execute_run_plan(plan, cfg)
+    assert summary.status == "failed"
+    state = json.loads(Path(summary.state_path).read_text(encoding="utf-8"))
+    assert state["tasks"]["reference_tree"]["status"] == "failed"
+    log = Path(plan.run_dir) / "logs" / "reference_tree.log"
+    assert "identity changed during task" in log.read_text(encoding="utf-8")
+
+
+def test_packaged_run_keeps_original_and_redacted_output_checksums(tmp_path: Path) -> None:
+    """Portable output manifests need their own hashes without erasing run evidence."""
+    cfg, plan = _plan_fixture(tmp_path)
+    assert execute_run_plan(plan, cfg).status == "complete"
+    original = Path(plan.run_dir)
+    packaged = tmp_path / "portable-run"
+    shutil.copytree(original, packaged)
+    _make_packaged_run_portable(packaged, original)
+    state = json.loads((packaged / "run-state.json").read_text(encoding="utf-8"))
+    task = state["tasks"]["combine_gene_trees"]
+    token = "${RUN_DIR}/outputs/gene_tree_manifest.tsv"
+    assert task["outputs"][token] == sha256_file(original / "outputs" / "gene_tree_manifest.tsv")
+    assert task["packaged_outputs"][token] == sha256_file(packaged / "outputs" / "gene_tree_manifest.tsv")
+    assert task["outputs"][token] != task["packaged_outputs"][token]
 
 
 def test_tree_validation_rejects_unknown_and_missing_taxa(tmp_path: Path) -> None:

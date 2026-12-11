@@ -164,6 +164,9 @@ def write_markdown_report(
             if k in inference and inference[k] is not None:
                 lines.append(f"- {k}: {inference[k]}")
         for k in [
+            "executed_method",
+            "executed_backend_version",
+            "executed_backend_sha256",
             "execution_status",
             "verified_tasks",
             "total_tasks",

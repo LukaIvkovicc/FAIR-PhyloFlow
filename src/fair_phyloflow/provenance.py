@@ -25,6 +25,7 @@ class Provenance:
     platform: dict[str, str]
     git: dict[str, str | bool | None]
     config_sha256: str
+    executed_backend: dict[str, str | None] | None
     tools: dict[str, dict[str, str | bool | None]]
     adapters: list[dict[str, str | bool | None]]
     commands_script: str | None
@@ -55,7 +56,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_provenance(*, config_path: Path, commands_script: Path | None) -> Provenance:
+def build_provenance(
+    *, config_path: Path, commands_script: Path | None, executed_backend: dict[str, str | None] | None = None
+) -> Provenance:
+    """Record current tool availability separately from the backend used by a run."""
     cfg = WorkflowConfig.load(config_path)
     iqtree_executable = cfg.execution.iqtree_bin
     iq = which(iqtree_executable)
@@ -101,6 +105,7 @@ def build_provenance(*, config_path: Path, commands_script: Path | None) -> Prov
         },
         git=_git_info(),
         config_sha256=sha256_file(config_path),
+        executed_backend=executed_backend,
         tools=tools,
         adapters=adapters,
         commands_script=commands_script.name if commands_script else None,

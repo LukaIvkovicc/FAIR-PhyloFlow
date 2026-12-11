@@ -30,7 +30,7 @@ TaskStatus = Literal[
 ]
 
 IQTREE_VERSION_SPEC = ">=2.2.2,<3"
-RUN_PLAN_SCHEMA_VERSION = "1.2"
+RUN_PLAN_SCHEMA_VERSION = "1.3"
 
 
 @dataclass(frozen=True)
@@ -66,8 +66,12 @@ class RunPlan:
     config_sha256: str
     run_dir: str
     backend: str
+    backend_identity: dict[str, str | None]
     required_version: str
     random_seed: int
+    source_loci_sha256: dict[str, str]
+    auxiliary_inputs_sha256: dict[str, str | None]
+    selection_sha256: dict[str, str]
     tasks: list[TaskSpec]
 
     @property
@@ -89,6 +93,7 @@ class TaskState:
     log_path: str | None = None
     outputs: dict[str, str] = field(default_factory=dict)
     validation_errors: list[str] = field(default_factory=list)
+    backend_identity: dict[str, str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,14 @@ class ExecutionSummary:
 def _digest(value: Any) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def run_plan_fingerprint_matches(plan: dict[str, Any]) -> bool:
+    """Verify a live plan's fingerprint before trusting its fields and tasks."""
+    payload = dict(plan)
+    expected = payload.pop("fingerprint", None)
+    payload.pop("created_at_utc", None)
+    return isinstance(expected, str) and _digest(payload) == expected
 
 
 def _now() -> str:
@@ -136,6 +149,33 @@ def _input_hashes(paths: list[str]) -> dict[str, str | None]:
     return {path: sha256_file(Path(path)) if Path(path).is_file() else None for path in paths}
 
 
+def _auxiliary_input_hashes(cfg: WorkflowConfig) -> dict[str, str | None]:
+    """Track input tables that contribute to readiness and reported resources."""
+    return {
+        name: sha256_file(path) if path is not None and path.is_file() else None
+        for name in ("taxa_table", "accessions_table")
+        for path in (getattr(cfg.input, name),)
+    }
+
+
+def _backend_identity(executable: str) -> dict[str, str | None]:
+    """Identify the resolved backend by version and bytes, including missing tools."""
+    status = which(executable)
+    resolved = status.resolved_path
+    digest = None
+    if resolved is not None:
+        try:
+            digest = sha256_file(Path(resolved))
+        except OSError:
+            # An unreadable binary cannot be safely distinguished for reuse.
+            digest = None
+    return {
+        "path": str(Path(resolved).resolve()) if resolved is not None else None,
+        "sha256": digest,
+        "version": safe_run_version([executable, "-version"]) if resolved is not None else None,
+    }
+
+
 def build_run_id(cfg: WorkflowConfig, config_path: Path, selected_loci: list[Path]) -> str:
     """Return a stable identity for the configuration and selected evidence."""
 
@@ -146,7 +186,18 @@ def build_run_id(cfg: WorkflowConfig, config_path: Path, selected_loci: list[Pat
             {"order": index, "name": path.name, "sha256": sha256_file(path)}
             for index, path in enumerate(selected_loci, start=1)
         ],
+        # Include excluded candidates because they influence the decisions we report.
+        "source_loci": _input_hashes(
+            [
+                str(path)
+                for path in sorted([*cfg.input.alignments_dir.glob("*.fa"), *cfg.input.alignments_dir.glob("*.fasta")])
+            ]
+        )
+        if cfg.input.alignments_dir is not None
+        else {},
         "backend": cfg.execution.iqtree_bin,
+        "backend_identity": _backend_identity(cfg.execution.iqtree_bin),
+        "auxiliary_inputs_sha256": _auxiliary_input_hashes(cfg),
         "version_spec": IQTREE_VERSION_SPEC,
         "threads": cfg.analysis.threads,
         "seed": cfg.analysis.random_seed,
@@ -163,6 +214,8 @@ def build_run_plan(
     run_dir: Path,
     concatenated_alignment: Path,
     selected_loci: list[Path],
+    source_loci_sha256: dict[str, str] | None = None,
+    selection_sha256: dict[str, str] | None = None,
 ) -> RunPlan:
     """Create the immutable IQ-TREE task contract for one workflow run."""
 
@@ -314,8 +367,12 @@ def build_run_plan(
         config_sha256=sha256_file(config_path),
         run_dir=str(run_dir.resolve()),
         backend="iqtree2",
+        backend_identity=_backend_identity(binary),
         required_version=IQTREE_VERSION_SPEC,
         random_seed=cfg.analysis.random_seed,
+        source_loci_sha256=source_loci_sha256 or {},
+        auxiliary_inputs_sha256=_auxiliary_input_hashes(cfg),
+        selection_sha256=selection_sha256 or {},
         tasks=[reference, *locus_tasks, combine, gcf, scf, normalized],
     )
 
@@ -558,15 +615,17 @@ def _execute_run_plan_unlocked(plan: RunPlan, cfg: WorkflowConfig) -> ExecutionS
 
     compatible, version_message = validate_iqtree_version(cfg.execution.iqtree_bin)
     if not compatible:
-        _write_json(
-            state_path,
-            {
-                "plan_fingerprint": plan.fingerprint,
-                "status": "blocked",
-                "message": version_message,
-                "tasks": {},
-            },
-        )
+        # Preserve any previous evidence if the tool temporarily disappears.
+        if not state_path.exists():
+            _write_json(
+                state_path,
+                {
+                    "plan_fingerprint": plan.fingerprint,
+                    "status": "blocked",
+                    "message": version_message,
+                    "tasks": {},
+                },
+            )
         return ExecutionSummary(
             status="blocked",
             run_dir=str(run_dir),
@@ -576,6 +635,19 @@ def _execute_run_plan_unlocked(plan: RunPlan, cfg: WorkflowConfig) -> ExecutionS
             total_tasks=len(plan.tasks),
             message=version_message,
             reason="external_tool",
+        )
+
+    current_backend = _backend_identity(cfg.execution.iqtree_bin)
+    if not current_backend["sha256"] or current_backend != plan.backend_identity:
+        return ExecutionSummary(
+            "blocked",
+            str(run_dir),
+            str(plan_path),
+            str(state_path),
+            0,
+            len(plan.tasks),
+            "IQ-TREE identity differs from the planned backend or cannot be verified; create a new run.",
+            "run_state",
         )
 
     existing: dict[str, Any] = {}
@@ -677,7 +749,14 @@ def _execute_run_plan_unlocked(plan: RunPlan, cfg: WorkflowConfig) -> ExecutionS
         cwd.mkdir(parents=True, exist_ok=True)
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"{task.task_id}.log"
-        state = TaskState(task.task_id, task.fingerprint, "running", started_at_utc=_now(), log_path=str(log_path))
+        state = TaskState(
+            task.task_id,
+            task.fingerprint,
+            "running",
+            started_at_utc=_now(),
+            log_path=str(log_path),
+            backend_identity=current_backend if task.kind.startswith("iqtree_") else None,
+        )
         states[task.task_id] = asdict(state)
         _write_json(
             state_path,
@@ -694,11 +773,19 @@ def _execute_run_plan_unlocked(plan: RunPlan, cfg: WorkflowConfig) -> ExecutionS
         elif task.kind == "normalize_concordance":
             code, output = _normalize_concordance(task)
         else:
-            code, output = run_argv(
-                task.argv,
-                cwd=cwd,
-                timeout=cfg.execution.command_timeout_seconds,
-            )
+            # A backend replaced while the workflow runs must not be recorded
+            # under the identity captured for earlier tasks.
+            if _backend_identity(cfg.execution.iqtree_bin) != current_backend:
+                code, output = 5, "IQ-TREE identity changed before task execution."
+            else:
+                code, output = run_argv(
+                    task.argv,
+                    cwd=cwd,
+                    timeout=cfg.execution.command_timeout_seconds,
+                )
+                if _backend_identity(cfg.execution.iqtree_bin) != current_backend:
+                    code = 5
+                    output += "\nIQ-TREE identity changed during task execution."
         log_path.write_text(output, encoding="utf-8")
         errors = [] if code == 0 else [f"Command exited with code {code}"]
         if not errors:
