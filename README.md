@@ -242,6 +242,10 @@ tasks are skipped only when their fingerprints, formats, and recorded checksums
 still match; changed evidence recursively invalidates dependent results.
 Every generated FAIR package can be independently checked with
 `fair-phyloflow verify-package <package-directory>`.
+Provenance records a Git commit only when the running module belongs to a
+verified source checkout. For an installed distribution without that source
+checkout, the commit is unknown rather than inferred from the user's current
+working directory.
 
 The executable route requires a concatenated reference tree and rejects a
 configuration that forbids concatenation. Its outgroup setting filters loci;

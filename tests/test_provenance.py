@@ -66,15 +66,23 @@ def test_executed_backend_is_separate_from_current_tool_probe(tmp_path: Path) ->
     assert provenance.tools[str(executable)]["version"] == "IQ-TREE version 2.3.6"
 
 
-def test_clean_git_state_is_reported_as_clean(monkeypatch) -> None:
+def test_clean_git_state_is_reported_as_clean(monkeypatch, tmp_path: Path) -> None:
+    """An editable checkout is inspected from the package location."""
+    source = tmp_path / "src" / "fair_phyloflow" / "provenance.py"
+    monkeypatch.setattr(provenance_module, "__file__", str(source))
     monkeypatch.setattr(
         provenance_module,
         "which",
         lambda _name: SimpleNamespace(available=True, resolved_path="/usr/bin/git"),
     )
 
-    def fake_run(argv: list[str]) -> tuple[int, str]:
-        if argv[1] == "rev-parse":
+    def fake_run(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str]:
+        """Return checkout information while checking the requested directory."""
+        if argv == ["git", "rev-parse", "--show-toplevel"]:
+            assert cwd == source.parent
+            return 0, str(tmp_path) + "\n"
+        assert cwd == tmp_path
+        if argv == ["git", "rev-parse", "HEAD"]:
             return 0, "abc123\n"
         return 0, ""
 
@@ -82,3 +90,23 @@ def test_clean_git_state_is_reported_as_clean(monkeypatch) -> None:
     git = provenance_module._git_info()
     assert git["commit"] == "abc123"
     assert git["dirty"] is False
+
+
+def test_installed_module_does_not_claim_enclosing_project_commit(monkeypatch, tmp_path: Path) -> None:
+    """A wheel inside another repository has no verified source checkout."""
+    installed = tmp_path / ".venv" / "site-packages" / "fair_phyloflow" / "provenance.py"
+    monkeypatch.setattr(provenance_module, "__file__", str(installed))
+    monkeypatch.setattr(
+        provenance_module, "which", lambda _name: SimpleNamespace(available=True, resolved_path="/usr/bin/git")
+    )
+
+    def fake_run(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str]:
+        """Simulate Git finding the unrelated parent repository."""
+        assert argv == ["git", "rev-parse", "--show-toplevel"]
+        assert cwd == installed.parent
+        return 0, str(tmp_path) + "\n"
+
+    monkeypatch.setattr(provenance_module, "run_argv", fake_run)
+    git = provenance_module._git_info()
+    assert git["commit"] is None
+    assert git["dirty"] is None

@@ -32,12 +32,31 @@ class Provenance:
 
 
 def _git_info() -> dict[str, str | bool | None]:
+    """Record the software checkout, never an unrelated caller's repository.
+
+    Installed wheels usually have no source checkout; in that case a missing
+    commit is more accurate than attributing the working directory's commit.
+    """
     g = which("git")
     if not g.available:
         return {"available": False, "path": None, "commit": None, "dirty": None}
 
-    commit_code, commit_output = run_argv(["git", "rev-parse", "HEAD"])
-    status_code, status_output = run_argv(["git", "status", "--porcelain"])
+    source_file = Path(__file__).resolve()
+    source_dir = source_file.parent
+    root_code, root_output = run_argv(["git", "rev-parse", "--show-toplevel"], cwd=source_dir)
+    root = Path(root_output.strip()) if root_code == 0 and root_output.strip() else None
+    # A virtual environment can live inside an unrelated Git project. Require
+    # the module to occupy this project's actual maintained source location.
+    if root is None or (root / "src" / "fair_phyloflow" / "provenance.py").resolve() != source_file:
+        return {
+            "available": True,
+            "path": Path(g.resolved_path).name if g.resolved_path else None,
+            "commit": None,
+            "dirty": None,
+        }
+
+    commit_code, commit_output = run_argv(["git", "rev-parse", "HEAD"], cwd=root)
+    status_code, status_output = run_argv(["git", "status", "--porcelain"], cwd=root)
     commit = commit_output.strip().splitlines()[0] if commit_code == 0 and commit_output.strip() else None
     dirty = bool(status_output.strip()) if status_code == 0 else None
     return {
