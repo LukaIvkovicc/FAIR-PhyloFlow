@@ -25,18 +25,38 @@ class Provenance:
     platform: dict[str, str]
     git: dict[str, str | bool | None]
     config_sha256: str
+    executed_backend: dict[str, str | None] | None
     tools: dict[str, dict[str, str | bool | None]]
     adapters: list[dict[str, str | bool | None]]
     commands_script: str | None
 
 
 def _git_info() -> dict[str, str | bool | None]:
+    """Record the software checkout, never an unrelated caller's repository.
+
+    Installed wheels usually have no source checkout; in that case a missing
+    commit is more accurate than attributing the working directory's commit.
+    """
     g = which("git")
     if not g.available:
         return {"available": False, "path": None, "commit": None, "dirty": None}
 
-    commit_code, commit_output = run_argv(["git", "rev-parse", "HEAD"])
-    status_code, status_output = run_argv(["git", "status", "--porcelain"])
+    source_file = Path(__file__).resolve()
+    source_dir = source_file.parent
+    root_code, root_output = run_argv(["git", "rev-parse", "--show-toplevel"], cwd=source_dir)
+    root = Path(root_output.strip()) if root_code == 0 and root_output.strip() else None
+    # A virtual environment can live inside an unrelated Git project. Require
+    # the module to occupy this project's actual maintained source location.
+    if root is None or (root / "src" / "fair_phyloflow" / "provenance.py").resolve() != source_file:
+        return {
+            "available": True,
+            "path": Path(g.resolved_path).name if g.resolved_path else None,
+            "commit": None,
+            "dirty": None,
+        }
+
+    commit_code, commit_output = run_argv(["git", "rev-parse", "HEAD"], cwd=root)
+    status_code, status_output = run_argv(["git", "status", "--porcelain"], cwd=root)
     commit = commit_output.strip().splitlines()[0] if commit_code == 0 and commit_output.strip() else None
     dirty = bool(status_output.strip()) if status_code == 0 else None
     return {
@@ -55,7 +75,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_provenance(*, config_path: Path, commands_script: Path | None) -> Provenance:
+def build_provenance(
+    *, config_path: Path, commands_script: Path | None, executed_backend: dict[str, str | None] | None = None
+) -> Provenance:
+    """Record current tool availability separately from the backend used by a run."""
     cfg = WorkflowConfig.load(config_path)
     iqtree_executable = cfg.execution.iqtree_bin
     iq = which(iqtree_executable)
@@ -101,6 +124,7 @@ def build_provenance(*, config_path: Path, commands_script: Path | None) -> Prov
         },
         git=_git_info(),
         config_sha256=sha256_file(config_path),
+        executed_backend=executed_backend,
         tools=tools,
         adapters=adapters,
         commands_script=commands_script.name if commands_script else None,

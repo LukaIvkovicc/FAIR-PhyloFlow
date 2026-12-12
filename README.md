@@ -218,7 +218,9 @@ fair-phyloflow package examples/demo_project/project.yaml
 fair-phyloflow verify-package results/demo_project/07_fair_package
 ```
 
-Preview the structured executable-route plan without running external tools:
+Preview the structured executable-route plan without running inference. If
+IQ-TREE is available, this also probes its version and hashes the executable
+so that the plan records the backend identity:
 
 ```bash
 fair-phyloflow execute examples/demo_project/project.yaml --plan-only
@@ -240,6 +242,17 @@ tasks are skipped only when their fingerprints, formats, and recorded checksums
 still match; changed evidence recursively invalidates dependent results.
 Every generated FAIR package can be independently checked with
 `fair-phyloflow verify-package <package-directory>`.
+Provenance records a Git commit only when the running module belongs to a
+verified source checkout. For an installed distribution without that source
+checkout, the commit is unknown rather than inferred from the user's current
+working directory.
+
+The executable route requires a concatenated reference tree and rejects a
+configuration that forbids concatenation. Its outgroup setting filters loci;
+it does not root the resulting tree. Report and package generation reject
+structured run evidence when its recorded inputs or settings no longer match
+the current project. See [the execution contract](docs/EXECUTABLE_ROUTE.md) for
+the input alphabet, provenance checks, and compatibility limits.
 
 Curated-accessions demo:
 

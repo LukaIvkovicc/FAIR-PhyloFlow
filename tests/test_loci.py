@@ -76,3 +76,17 @@ def test_invalid_locus_does_not_raise_default_taxon_threshold(tmp_path: Path) ->
     selected = classify_loci_for_selection(compute_locus_metrics(tmp_path), cfg).set_index("locus_id")
     assert bool(selected.loc["valid", "selected"]) is True
     assert bool(selected.loc["invalid", "selected"]) is False
+
+
+def test_nucleotide_alphabet_and_colliding_locus_names(tmp_path: Path) -> None:
+    """Keep IUPAC ambiguity while rejecting identifiable protein and duplicate IDs."""
+    (tmp_path / "dna.fa").write_text(">a\nACGTRYSWKMBDHVN?-\n>b\nACGTRYSWKMBDHVN?-\n", encoding="utf-8")
+    (tmp_path / "protein.fa").write_text(">a\nMELPQ\n>b\nMELPQ\n", encoding="utf-8")
+    (tmp_path / "marker.fa").write_text(">a\nACGT\n>b\nACGT\n", encoding="utf-8")
+    (tmp_path / "marker.fasta").write_text(">a\nACGT\n>b\nACGT\n", encoding="utf-8")
+    metrics = compute_locus_metrics(tmp_path).set_index("file")
+    assert bool(metrics.loc["dna.fa", "valid"]) is True
+    assert "invalid_nucleotide_characters:" in metrics.loc["protein.fa", "validation_errors"]
+    for name in ("marker.fa", "marker.fasta"):
+        assert bool(metrics.loc[name, "valid"]) is False
+        assert "duplicate_locus_id" in metrics.loc[name, "validation_errors"]

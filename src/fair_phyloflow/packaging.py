@@ -139,6 +139,27 @@ def _make_packaged_run_portable(packaged_run: Path, source_run: Path) -> None:
             text = path.read_text(encoding="utf-8", errors="replace")
             path.write_text(text.replace(str(source_run), "${RUN_DIR}"), encoding="utf-8")
 
+    # Redacting paths can alter a verified text output. Preserve its original
+    # execution checksum and separately record the packaged copy's checksum.
+    state_path = packaged_run / "run-state.json"
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for task in state.get("tasks", {}).values():
+            if task.get("status") != "verified":
+                continue
+            packaged_outputs: dict[str, str] = {}
+            for name in task.get("outputs", {}):
+                prefix = "${RUN_DIR}/"
+                if not name.startswith(prefix):
+                    raise ValueError(f"Invalid packaged output location: {name}")
+                relative = Path(name[len(prefix) :])
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError(f"Invalid packaged output location: {name}")
+                packaged_outputs[name] = sha256_file(packaged_run / relative)
+            task["packaged_outputs"] = packaged_outputs
+        state["packaged_output_policy"] = "outputs record original checksums; packaged_outputs reflect path redaction"
+        state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
 
 def write_checksum_manifest(package_dir: Path) -> Path:
     """Write a deterministic SHA-256 inventory of packaged evidence."""
@@ -202,6 +223,108 @@ def verify_fair_package(package_dir: Path) -> list[str]:
     for required in sorted(REQUIRED_PACKAGE_FILES):
         if not (package_dir / required).is_file():
             errors.append(f"Missing required package file: {required}")
+    # Checksums prove that files are intact; compare their declared run
+    # identities as well so a self-consistent mixed-generation package fails.
+    snapshot_path = package_dir / "project.snapshot.json"
+    provenance_path = package_dir / "provenance.json"
+    if snapshot_path.is_file() and provenance_path.is_file():
+        try:
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+            snapshot_hash = snapshot.get("_source", {}).get("sha256")
+            provenance_hash = provenance.get("config_sha256")
+            if snapshot_hash or provenance_hash:
+                if not snapshot_hash or snapshot_hash != provenance_hash:
+                    errors.append("Configuration snapshot and report provenance do not match.")
+                evidence_path = package_dir / "report-evidence.json"
+                report_evidence: dict[str, object] = {}
+                if evidence_path.is_file():
+                    report_evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+                    if report_evidence.get("config_sha256") != snapshot_hash:
+                        errors.append("Report evidence and configuration snapshot do not match.")
+                    recorded_files = report_evidence.get("evidence_sha256", {})
+                    if not isinstance(recorded_files, dict):
+                        raise ValueError("Invalid report evidence inventory")
+                    for recorded, packaged in (
+                        ("07_fair_package/workflow_report.md", "report.md"),
+                        ("07_fair_package/workflow_report.html", "report.html"),
+                        ("07_fair_package/provenance.json", "provenance.json"),
+                    ):
+                        if recorded_files.get(recorded) != sha256_file(package_dir / packaged):
+                            errors.append(f"Report evidence does not match packaged {packaged}.")
+                else:
+                    errors.append("Report evidence is missing; this package cannot be tied to its source inputs.")
+                latest_path = package_dir / "08_runs" / "latest-run.json"
+                if latest_path.is_file():
+                    latest = json.loads(latest_path.read_text(encoding="utf-8"))
+                    run_id = latest.get("run_id")
+                    if (
+                        not isinstance(run_id, str)
+                        or not run_id
+                        or Path(run_id).name != run_id
+                        or run_id in {".", ".."}
+                    ):
+                        raise ValueError("Invalid packaged run identifier")
+                    plan = json.loads((latest_path.parent / run_id / "run-plan.json").read_text(encoding="utf-8"))
+                    if plan.get("config_sha256") != snapshot_hash:
+                        errors.append("Packaged run and configuration snapshot do not match.")
+                    if report_evidence and report_evidence.get("source_loci_sha256") != plan.get("source_loci_sha256"):
+                        errors.append("Report inputs and packaged run inputs do not match.")
+                    if report_evidence and report_evidence.get("other_inputs_sha256") != plan.get(
+                        "auxiliary_inputs_sha256"
+                    ):
+                        errors.append("Report metadata inputs and packaged run inputs do not match.")
+                    source_file = latest_path.parent / run_id / "inputs" / "source-loci-sha256.json"
+                    if json.loads(source_file.read_text(encoding="utf-8")) != plan.get("source_loci_sha256"):
+                        errors.append("Packaged input inventory does not match the run plan.")
+                    if latest.get("plan_fingerprint") != plan.get("fingerprint"):
+                        errors.append("Packaged run pointer and run plan do not match.")
+                    selection_hashes = plan.get("selection_sha256")
+                    if not isinstance(selection_hashes, dict) or not selection_hashes:
+                        errors.append("Packaged run does not bind selection tables.")
+                    else:
+                        for name, digest in selection_hashes.items():
+                            if not isinstance(name, str) or Path(name).name != name:
+                                raise ValueError("Invalid selection table identifier")
+                            table = package_dir / "03_loci" / name
+                            if not table.is_file() or sha256_file(table) != digest:
+                                errors.append(f"Packaged selection table does not match the run: {name}")
+                    state_path = latest_path.parent / run_id / "run-state.json"
+                    if state_path.is_file():
+                        state = json.loads(state_path.read_text(encoding="utf-8"))
+                        if state.get("plan_fingerprint") != plan.get("fingerprint"):
+                            errors.append("Packaged run state and run plan do not match.")
+                        tasks = {task["task_id"]: task for task in plan.get("tasks", [])}
+                        for task_id, task in state.get("tasks", {}).items():
+                            if task.get("status") != "verified":
+                                continue
+                            planned = tasks.get(task_id)
+                            outputs = task.get("outputs")
+                            packaged_outputs = task.get("packaged_outputs")
+                            if not isinstance(planned, dict) or not isinstance(outputs, dict):
+                                raise ValueError(f"Invalid verified task: {task_id}")
+                            if not isinstance(packaged_outputs, dict) or set(packaged_outputs) != set(outputs):
+                                raise ValueError(f"Missing packaged output checksums for task: {task_id}")
+                            if task.get("fingerprint") != planned.get("fingerprint") or set(outputs) != set(
+                                planned["expected_outputs"]
+                            ):
+                                errors.append(f"Packaged verified task does not match its plan: {task_id}")
+                            if planned["kind"].startswith("iqtree_") and task.get("backend_identity") != plan.get(
+                                "backend_identity"
+                            ):
+                                errors.append(f"Packaged task has a different backend identity: {task_id}")
+                            for name, digest in packaged_outputs.items():
+                                prefix = "${RUN_DIR}/"
+                                if not isinstance(name, str) or not name.startswith(prefix):
+                                    raise ValueError(f"Unsafe output location for task: {task_id}")
+                                relative_output = Path(name[len(prefix) :])
+                                if relative_output.is_absolute() or ".." in relative_output.parts:
+                                    raise ValueError(f"Unsafe output location for task: {task_id}")
+                                output = latest_path.parent / run_id / relative_output
+                                if not output.is_file() or sha256_file(output) != digest:
+                                    errors.append(f"Packaged verified output does not match task {task_id}: {name}")
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
+            errors.append("Could not validate package run and configuration identities.")
     if not manifest.is_file():
         errors.append("Missing manifest-sha256.tsv")
     else:
